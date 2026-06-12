@@ -1,0 +1,269 @@
+# ==========================================
+# PT Calculation
+# Using Original Excess Return
+# ==========================================
+
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(zoo)
+library(writexl)
+
+
+# ==========================================
+# 1. Read and prepare data
+# ==========================================
+
+data <- read_excel("Monthly_Final_Data_Before_PT.xlsx") %>%
+  mutate(
+    Symbol = sprintf("%06d", as.numeric(Symbol)),
+    Month = substr(as.character(Month), 1, 7),
+    MonthDate = as.Date(paste0(Month, "-01")),
+    ExcessReturn = as.numeric(ExcessReturn)
+  ) %>%
+
+  # Remove invalid stock codes and months
+  filter(
+    !is.na(Symbol),
+    !is.na(MonthDate)
+  ) %>%
+
+  # Keep one observation for each stock-month
+  distinct(Symbol, MonthDate, .keep_all = TRUE) %>%
+
+  # Convert infinite returns to missing values
+  mutate(
+    ExcessReturn = if_else(
+      is.finite(ExcessReturn),
+      ExcessReturn,
+      NA_real_
+    )
+  ) %>%
+
+  # Add missing calendar months
+  group_by(Symbol) %>%
+  complete(
+    MonthDate = seq(
+      min(MonthDate),
+      max(MonthDate),
+      by = "month"
+    )
+  ) %>%
+
+  arrange(MonthDate, .by_group = TRUE) %>%
+
+  mutate(
+    Month = format(MonthDate, "%Y-%m")
+  ) %>%
+
+  ungroup()
+
+
+# ==========================================
+# 2. Set prospect theory parameters
+# ==========================================
+
+alpha  <- 0.88
+lambda <- 2.25
+gamma  <- 0.61
+delta  <- 0.69
+
+window_size <- 60
+
+
+# ==========================================
+# 3. Define prospect theory functions
+# ==========================================
+
+# Value function
+value_fun <- function(x) {
+  ifelse(
+    x >= 0,
+    abs(x)^alpha,
+    -lambda * abs(x)^alpha
+  )
+}
+
+
+# Probability weighting function for gains
+w_plus <- function(p) {
+  p^gamma /
+    (p^gamma + (1 - p)^gamma)^(1 / gamma)
+}
+
+
+# Probability weighting function for losses
+w_minus <- function(p) {
+  p^delta /
+    (p^delta + (1 - p)^delta)^(1 / delta)
+}
+
+
+# ==========================================
+# 4. Draw prospect theory figures
+# ==========================================
+
+par(mfrow = c(1, 2))
+
+
+# Value function
+curve(
+  value_fun(x),
+  from = -1,
+  to = 1,
+  lwd = 2,
+  xlab = "Outcome x",
+  ylab = "Value v(x)",
+  main = "Prospect Theory Value Function"
+)
+
+abline(h = 0, v = 0, lty = 2)
+
+
+# Probability weighting functions
+curve(
+  w_plus(x),
+  from = 0.001,
+  to = 0.999,
+  lwd = 2,
+  ylim = c(0, 1),
+  xlab = "Probability p",
+  ylab = "Decision Weight w(p)",
+  main = "Probability Weighting Functions"
+)
+
+curve(
+  w_minus(x),
+  from = 0.001,
+  to = 0.999,
+  add = TRUE,
+  lwd = 2,
+  lty = 2
+)
+
+abline(0, 1, lty = 3)
+
+legend(
+  "topleft",
+  legend = c(
+    "Positive transformed probability",
+    "Negative transformed probability",
+    "45-degree line"
+  ),
+  lwd = c(2, 2, 1),
+  lty = c(1, 2, 3),
+  bty = "n"
+)
+
+par(mfrow = c(1, 1))
+
+
+# ==========================================
+# 5. Define PT calculation function
+# ==========================================
+
+pt_fun <- function(x) {
+
+  # Require 60 complete monthly returns
+  if (length(x) != window_size || anyNA(x)) {
+    return(NA_real_)
+  }
+
+  # Sort returns from lowest to highest
+  x <- sort(as.numeric(x))
+
+  # Separate losses and gains
+  loss <- x[x < 0]
+  gain <- x[x > 0]
+
+
+  # Loss component
+  if (length(loss) == 0) {
+
+    pt_loss <- 0
+
+  } else {
+
+    j <- seq_along(loss)
+
+    loss_weight <-
+      w_minus(j / window_size) -
+      w_minus((j - 1) / window_size)
+
+    pt_loss <- sum(
+      value_fun(loss) * loss_weight
+    )
+  }
+
+
+  # Gain component
+  if (length(gain) == 0) {
+
+    pt_gain <- 0
+
+  } else {
+
+    j <- seq_along(gain)
+    n <- length(gain)
+
+    gain_weight <-
+      w_plus((n - j + 1) / window_size) -
+      w_plus((n - j) / window_size)
+
+    pt_gain <- sum(
+      value_fun(gain) * gain_weight
+    )
+  }
+
+
+  # Total PT value
+  pt_loss + pt_gain
+}
+
+
+# ==========================================
+# 6. Calculate monthly PT for each stock
+# ==========================================
+
+data_with_pt <- data %>%
+  group_by(Symbol) %>%
+  arrange(MonthDate, .by_group = TRUE) %>%
+
+  mutate(
+    PT = rollapplyr(
+      lag(ExcessReturn),
+      width = window_size,
+      FUN = pt_fun,
+      fill = NA_real_
+    )
+  ) %>%
+
+  ungroup() %>%
+
+  # Remove the temporary date variable
+  select(-MonthDate) %>%
+
+  arrange(Symbol, Month)
+
+
+# ==========================================
+# 7. Export PT results
+# ==========================================
+
+write_xlsx(
+  data_with_pt,
+  "Monthly_Final_Data_With_PT.xlsx"
+)
+
+
+# ==========================================
+# 8. Check PT results
+# ==========================================
+
+head(data_with_pt)
+
+summary(data_with_pt$PT)
+
+colSums(is.na(data_with_pt))
+
+View(data_with_pt)
